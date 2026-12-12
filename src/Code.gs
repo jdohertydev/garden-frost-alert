@@ -1,4 +1,4 @@
-/** Garden Frost Alert — public demo — Google Apps Script (V8). */
+/** Garden Frost Alert v1.2 — public demo — Google Apps Script (V8). */
 const CFG = Object.freeze({
   get RECIPIENTS() { return recipients_('WEATHER_RECIPIENTS'); },
   get ADMIN() { return recipients_('ADMIN_EMAIL', true); },
@@ -6,7 +6,7 @@ const CFG = Object.freeze({
   get LON() { return coordinate_('LONGITUDE', 180); },
   get TZ() { return P().getProperty('TIME_ZONE') || 'Europe/London'; },
   WARN: 3, CLEAR: 4, FIRST_HOUR: 12, URGENT_HOURS: 6,
-  ESCALATION_DROP: 2, CLEAR_CHECKS: 2, REPORT_HOUR: 9
+  ESCALATION_DROP: 2, CLEAR_CHECKS: 2, REPORT_HOUR: 9, MAX_LOCATION_KM: 10
 });
 const P = () => PropertiesService.getScriptProperties();
 const HOUR = 3600000;
@@ -31,6 +31,7 @@ function coordinate_(key, limit) {
 function validateConfiguration_() {
   const recipients = CFG.RECIPIENTS.split(',').length;
   CFG.ADMIN; CFG.LAT; CFG.LON;
+  if (!(P().getProperty('WEATHERAPI_KEY') || '').trim()) throw new Error('Set WEATHERAPI_KEY script property.');
   // Validate the configured timezone without a network call.
   Utilities.formatDate(new Date(), CFG.TZ, 'yyyy-MM-dd');
   return recipients;
@@ -62,7 +63,7 @@ function setupProject() {
 function testWeatherConnection() {
   const now = new Date(); const f = fetchForecast_(now);
   log_('TEST',f,'NONE','Live API connectivity test; no alert sent.');
-  console.log(JSON.stringify({current:f.current, minimum:f.min, coldest:fmt_(f.coldest,'EEE d MMM HH:mm'), hours:f.points.length}));
+  console.log(JSON.stringify({provider:f.provider, matchedLocation:f.matchedLocation, distanceKm:f.distanceKm, current:f.current, minimum:f.min, coldest:fmt_(f.coldest,'EEE d MMM HH:mm'), hours:f.points.length}));
 }
 
 // STEP 3: send only the administrator an example of the proposed email. No live state changes.
@@ -80,9 +81,9 @@ function activateSystem() {
       console.log('Already active.'); return;
     }
     // Preflight access without sending a weather email.
-    const recipients = validateConfiguration_();
+    validateConfiguration_();
     fetchForecast_(new Date()); sheet_().getLastRow();
-    if (MailApp.getRemainingDailyQuota() < recipients + 1) throw new Error('Insufficient email quota.');
+    if (MailApp.getRemainingDailyQuota() < CFG.RECIPIENTS.split(',').length + 1) throw new Error('Insufficient email quota.');
     removeTriggers_();
     ScriptApp.newTrigger('hourlyCheck').timeBased().everyHours(1).create();
     P().setProperty('ENABLED','true');
@@ -166,21 +167,105 @@ function decide_(previous,f,localHour,nowMs) {
   return {type,state:s,reason};
 }
 
+// Try the primary and then the backup once per check. Never log a request URL or API key.
 function fetchForecast_(now) {
-  const url='https://api.open-meteo.com/v1/forecast?latitude='+CFG.LAT+'&longitude='+CFG.LON+'&current=temperature_2m&hourly=temperature_2m&forecast_days=3&timezone=GMT&timeformat=unixtime&temperature_unit=celsius';
-  let err;
-  for(let i=0;i<3;i++) {
-    try {
-      const res=UrlFetchApp.fetch(url,{muteHttpExceptions:true});
-      if(res.getResponseCode()!==200) throw new Error('Weather API HTTP '+res.getResponseCode());
-      return parseForecast_(JSON.parse(res.getContentText()),now);
-    } catch(e) { err=e; if(i<2) Utilities.sleep((i+1)*2000); }
+  return selectForecast_(now, fetchWeatherAPI_, fetchOpenMeteo_);
+}
+function selectForecast_(now, primary, backup) {
+  let firstError;
+  try { return primary(now); }
+  catch (e) { firstError = safeProviderError_(e); }
+  try {
+    const f = backup(now);
+    f.fallback = true;
+    f.primaryError = firstError;
+    return f;
+  } catch (e) {
+    throw new Error('Both forecast providers failed: WeatherAPI: '+firstError+'; Open-Meteo: '+safeProviderError_(e));
   }
-  throw new Error('Forecast unavailable after 3 attempts: '+err);
+}
+function providerError_(message) {
+  const e = new Error(message); e.safeProviderMessage = message; return e;
+}
+function safeProviderError_(e) {
+  return e && e.safeProviderMessage ? e.safeProviderMessage : 'Forecast request or validation failed';
+}
+function fetchJson_(url) {
+  let response;
+  try { response = UrlFetchApp.fetch(url, {muteHttpExceptions:true}); }
+  catch (e) { throw providerError_('Connection failed'); }
+  const status = response.getResponseCode();
+  if (status !== 200) throw providerError_('HTTP '+status);
+  try { return JSON.parse(response.getContentText()); }
+  catch (e) { throw providerError_('Invalid JSON'); }
+}
+function locationDistanceKm_(lat, lon) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lon) || Math.abs(lat)>90 || Math.abs(lon)>180) throw providerError_('Missing or invalid matched coordinates');
+  const rad = x => x*Math.PI/180;
+  const a = Math.sin(rad(lat-CFG.LAT)/2)**2 + Math.cos(rad(CFG.LAT))*Math.cos(rad(lat))*Math.sin(rad(lon-CFG.LON)/2)**2;
+  return 6371*2*Math.asin(Math.sqrt(Math.min(1,a)));
+}
+function validateLocation_(lat,lon) {
+  const km=locationDistanceKm_(lat,lon);
+  if (km>CFG.MAX_LOCATION_KM) throw providerError_('Matched location too far away ('+km.toFixed(1)+' km)');
+  return km;
+}
+function normalizeWeatherAPI_(data,now) {
+  if (!data || !data.location || !data.current || !data.forecast || !Array.isArray(data.forecast.forecastday)) throw providerError_('Incomplete WeatherAPI response');
+  const km=validateLocation_(data.location.lat,data.location.lon);
+  if(data.location.tz_id!==CFG.TZ) throw providerError_('Unexpected matched time zone');
+  const hours=data.forecast.forecastday.flatMap(d=>Array.isArray(d.hour)?d.hour:[]);
+  const f=validateProviderForecast_({current:{temperature_2m:data.current.temp_c,time:data.current.last_updated_epoch},hourly:{time:hours.map(h=>h.time_epoch),temperature_2m:hours.map(h=>h.temp_c)}},now);
+  return Object.assign(f,{provider:'WeatherAPI.com',matchedLocation:String(data.location.name||'Unknown'),matchedLat:data.location.lat,matchedLon:data.location.lon,distanceKm:km,currentUpdated:new Date(data.current.last_updated_epoch*1000)});
+}
+function validateProviderForecast_(data,now) {
+  try { return parseForecast_(data,now); }
+  catch(e) { throw providerError_('Incomplete, invalid or stale forecast'); }
+}
+function fetchWeatherAPI_(now) {
+  const key=P().getProperty('WEATHERAPI_KEY');
+  if(!key) throw providerError_('WEATHERAPI_KEY missing');
+  const url='https://api.weatherapi.com/v1/forecast.json?key='+encodeURIComponent(key)+'&q='+CFG.LAT+','+CFG.LON+'&days=3&aqi=no&alerts=no';
+  return normalizeWeatherAPI_(fetchJson_(url),now);
+}
+function fetchOpenMeteo_(now) {
+  const url='https://api.open-meteo.com/v1/forecast?latitude='+CFG.LAT+'&longitude='+CFG.LON+'&current=temperature_2m&hourly=temperature_2m&forecast_days=3&timezone=GMT&timeformat=unixtime&temperature_unit=celsius&cell_selection=land';
+  const data=fetchJson_(url);
+  const km=validateLocation_(data.latitude,data.longitude);
+  const f=validateProviderForecast_(data,now);
+  return Object.assign(f,{provider:'Open-Meteo',matchedLocation:'Forecast grid cell',matchedLat:data.latitude,matchedLon:data.longitude,distanceKm:km,currentUpdated:new Date(data.current.time*1000)});
+}
+// No emails, log writes or alert state changes. Test the primary alone.
+function testWeatherAPIConnection() {
+  const f=fetchWeatherAPI_(new Date());
+  console.log('Provider: '+f.provider+'; matched location: '+f.matchedLocation);
+  console.log('Requested coordinates: '+CFG.LAT+', '+CFG.LON);
+  console.log('Matched coordinates: '+f.matchedLat+', '+f.matchedLon+'; distance: '+f.distanceKm.toFixed(2)+' km');
+  console.log('Current temperature: '+deg_(f.current)+'; data updated: '+fmt_(f.currentUpdated,'EEE d MMM HH:mm'));
+  console.log('Next 24h minimum: '+deg_(f.min)+'; coldest time: '+fmt_(f.coldest,'EEE d MMM HH:mm')+'; readings: '+f.points.length);
+  console.log('SUCCESS: primary connection, location and forecast checks passed.');
+}
+// Pure simulated provider-switching tests. No network calls or email.
+function testProviderSwitching() {
+  const now=new Date(); let backupCalls=0;
+  const primary=()=>({provider:'WeatherAPI.com'});
+  const backup=()=>{backupCalls++; return {provider:'Open-Meteo'};};
+  const fail=()=>{throw providerError_('HTTP 429');};
+  function check(ok,label){if(!ok) throw new Error('Test failed: '+label);}
+  check(selectForecast_(now,primary,backup).provider==='WeatherAPI.com'&&backupCalls===0,'primary success');
+  const f=selectForecast_(now,fail,backup);
+  check(f.provider==='Open-Meteo'&&f.fallback&&f.primaryError==='HTTP 429'&&backupCalls===1,'429 fallback');
+  let err; try {selectForecast_(now,fail,fail);}catch(e){err=e;}
+  check(err&&err.message.includes('Both forecast providers failed'),'both fail');
+  check(validateLocation_(CFG.LAT,CFG.LON)===0,'correct location');
+  let distant; try{validateLocation_(CFG.LAT+1,CFG.LON);}catch(e){distant=e;}
+  check(distant&&distant.message.includes('too far'),'distant location rejected');
+  check(safeProviderError_(new Error('private URL'))==='Forecast request or validation failed','secret-safe error');
+  console.log('All 6 provider switching and location tests passed. No network or email used.');
 }
 function parseForecast_(data,now) {
   const n=now.getTime(), c=data.current, h=data.hourly;
-  if (!c || !h || !Array.isArray(h.time) || !Array.isArray(h.temperature_2m) || h.time.length!==h.temperature_2m.length || !Number.isFinite(c.temperature_2m) || !Number.isFinite(c.time) || Math.abs(c.time*1000-n)>90*60000) throw new Error('Incomplete or stale forecast.');
+  if (!c || !h || !Array.isArray(h.time) || !Array.isArray(h.temperature_2m) || h.time.length!==h.temperature_2m.length || !Number.isFinite(c.temperature_2m) || !Number.isFinite(c.time) || (n-c.time*1000>90*60000 || c.time*1000-n>5*60000)) throw new Error('Incomplete or stale forecast.');
   const points=[{time:c.time*1000,temp:c.temperature_2m}];
   const expectedFirst=Math.ceil(n/HOUR)*HOUR;
   const hours=new Map();
@@ -218,9 +303,12 @@ function sendWeather_(type,f,test,testRecipient) {
   const follow=isClear?'Frost is not expected in the next 24 hours.':isEsc?'':'Another email will let you know when the frost risk has eased.';
   const note=test?'TEST EMAIL – example only. No action needed.':'';
   const banner=test?'<div style="padding:12px;background:#fff2cf;color:#76580f;font-weight:bold;margin-bottom:16px">'+note+'</div>':'';
+  const sourceName=f.provider==='Open-Meteo'?'Open-Meteo':f.provider==='WeatherAPI.com'?'WeatherAPI.com':'Example data';
+  const sourceUrl=f.provider==='Open-Meteo'?'https://open-meteo.com/':f.provider==='WeatherAPI.com'?'https://www.weatherapi.com/':'';
+  const sourceHtml=sourceUrl?'<a href="'+sourceUrl+'">'+sourceName+'</a>':sourceName;
   const temperature=isClear?'':'<div style="background:#f2f7fa;border:1px solid #dce5eb;padding:16px;margin:20px 0"><div style="font-size:15px">Lowest expected temperature</div><div style="font-size:34px;font-weight:bold;color:#287aa7;margin:5px 0">'+deg_(f.min)+'</div><div style="font-size:16px">'+esc_(when(f.coldest))+'</div></div>';
-  const html='<div style="background:#eef3f6;padding:12px;font-family:Arial,sans-serif;color:#203849"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;margin:auto;background:#fff;border:1px solid #dce5eb"><tr><td style="background:#173b53;color:#fff;padding:20px"><div style="font-size:25px;font-weight:bold">Garden Frost Alert</div><div style="font-size:14px;color:#dceaf5;margin-top:5px">Your garden weather service</div></td></tr><tr><td style="padding:22px;font-size:18px;line-height:1.5">'+banner+'<h1 style="font-size:24px;line-height:1.2;margin:0 0 18px;color:'+(isClear?'#267650':'#a34d30')+'">'+headline+'</h1><p>Hello,</p>'+(isClear?'<p>'+follow+'</p>':'')+'<p style="font-weight:bold">'+esc_(action)+'</p>'+temperature+(!isClear&&follow?'<p>'+follow+'</p>':'')+'</td></tr><tr><td style="padding:14px 22px;border-top:1px solid #dce5eb;font-size:12px;color:#657986">Automatic garden weather alert · your local area<br>Weather data: <a href="https://open-meteo.com/">Open-Meteo</a></td></tr></table></div>';
-  const body=(test?note+'\n\n':'')+headline+'\n\nHello,\n\n'+(isClear?follow+'\n\n':'')+action+(isClear?'':'\n\nLowest expected temperature: '+deg_(f.min)+'\n'+when(f.coldest))+(!isClear&&follow?'\n\n'+follow:'')+'\n\nAutomatic garden weather alert · your local area\nWeather data: https://open-meteo.com/';
+  const html='<div style="background:#eef3f6;padding:12px;font-family:Arial,sans-serif;color:#203849"><table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;margin:auto;background:#fff;border:1px solid #dce5eb"><tr><td style="background:#173b53;color:#fff;padding:20px"><div style="font-size:25px;font-weight:bold">Garden Frost Alert</div><div style="font-size:14px;color:#dceaf5;margin-top:5px">Your garden weather service</div></td></tr><tr><td style="padding:22px;font-size:18px;line-height:1.5">'+banner+'<h1 style="font-size:24px;line-height:1.2;margin:0 0 18px;color:'+(isClear?'#267650':'#a34d30')+'">'+headline+'</h1><p>Hello,</p>'+(isClear?'<p>'+follow+'</p>':'')+'<p style="font-weight:bold">'+esc_(action)+'</p>'+temperature+(!isClear&&follow?'<p>'+follow+'</p>':'')+'</td></tr><tr><td style="padding:14px 22px;border-top:1px solid #dce5eb;font-size:12px;color:#657986">Automatic garden weather alert · your local area<br>Weather data: '+sourceHtml+'</td></tr></table></div>';
+  const body=(test?note+'\n\n':'')+headline+'\n\nHello,\n\n'+(isClear?follow+'\n\n':'')+action+(isClear?'':'\n\nLowest expected temperature: '+deg_(f.min)+'\n'+when(f.coldest))+(!isClear&&follow?'\n\n'+follow:'')+'\n\nAutomatic garden weather alert · your local area\nWeather data: '+(sourceUrl||sourceName);
   MailApp.sendEmail({to:test?(testRecipient||CFG.ADMIN):CFG.RECIPIENTS,subject:(test?'[TEST] ':'')+'Garden Frost Alert | '+headline+(isClear?'':' ('+deg_(f.min)+')'),body,htmlBody:html,name:'Garden Frost Alert'});
   console.log((test?'TEST ':'LIVE ')+type+' sent.');
 }
@@ -229,7 +317,8 @@ function testDeliveryToRecipients() { sendWeather_('WARNING',sample_(false),true
 function sheet_() { const id=P().getProperty('LOG_ID'); if(!id) throw new Error('Run setupProject first.'); return SpreadsheetApp.openById(id).getSheetByName('Activity'); }
 function logUrl_() { return 'https://docs.google.com/spreadsheets/d/'+P().getProperty('LOG_ID')+'/edit'; }
 function log_(status,f,notification,details) {
-  sheet_().appendRow([new Date(),status,f?f.current:'',f?f.min:'',f?fmt_(f.coldest,'EEE d MMM HH:mm'):'',notification,details]);
+  const source=f&&f.provider?'[Provider: '+f.provider+'] [Match: '+f.distanceKm.toFixed(2)+' km] [Current data updated: '+fmt_(f.currentUpdated,'EEE d MMM HH:mm')+'] '+(f.fallback?'[Fallback: '+f.primaryError+'] ':''):'';
+  sheet_().appendRow([new Date(),status,f?f.current:'',f?f.min:'',f?fmt_(f.coldest,'EEE d MMM HH:mm'):'',notification,source+details]);
 }
 function adminMail_(subject,body) { MailApp.sendEmail({to:CFG.ADMIN,subject:'Garden Frost Alert | '+subject,body,name:'Garden Frost Alert'}); }
 function sendHealth_(now,test) {
@@ -239,7 +328,7 @@ function sendHealth_(now,test) {
   const count=t=>rows.filter(r=>r[5]===t).length;
   const last=P().getProperty('LAST_SUCCESS');
   const status=P().getProperty('ENABLED')!=='true'?'DISABLED':P().getProperty('FAILURE_ACTIVE')==='true'?'DEGRADED':!last||now.getTime()-new Date(last).getTime()>2*HOUR?'CHECK REQUIRED':'OPERATIONAL';
-  const lines=[['System status',status],['Successful checks',ok.length],['Failed checks',errors.length],['Frost warnings',count('WARNING')],['Escalations',count('ESCALATION')],['All-clear messages',count('CLEAR')],['Lowest forecast temperature',nums.length?deg_(Math.min(...nums)):'No live data'],['Last successful check',last?fmt_(last,'EEE d MMM yyyy HH:mm'):'None']];
+  const lines=[['System status',status],['Successful checks',ok.length],['Failed checks',errors.length],['WeatherAPI checks',ok.filter(r=>String(r[6]).includes('[Provider: WeatherAPI.com]')).length],['Backup checks',ok.filter(r=>String(r[6]).includes('[Provider: Open-Meteo]')).length],['Frost warnings',count('WARNING')],['Escalations',count('ESCALATION')],['All-clear messages',count('CLEAR')],['Lowest forecast temperature',nums.length?deg_(Math.min(...nums)):'No live data'],['Last successful check',last?fmt_(last,'EEE d MMM yyyy HH:mm'):'None']];
   const body=lines.map(r=>r.join(': ')).join('\n')+'\n\nActivity log: '+logUrl_();
   const html='<div style="font-family:Arial,sans-serif;max-width:600px;color:#203849"><div style="background:#173b53;color:white;padding:22px"><h2 style="margin:0">Garden Frost Alert</h2><p>Weekly system health report</p></div><p>Previous seven days · '+esc_(fmt_(now,'d MMMM yyyy'))+'</p><table width="100%" cellspacing="0">'+lines.map(r=>'<tr><td style="padding:10px;border-bottom:1px solid #ddd">'+esc_(r[0])+'</td><td style="padding:10px;border-bottom:1px solid #ddd;text-align:right;font-weight:bold">'+esc_(r[1])+'</td></tr>').join('')+'</table><p><a href="'+logUrl_()+'">Open activity log</a></p></div>';
   MailApp.sendEmail({to:CFG.ADMIN,subject:(test?'[TEST] ':'')+'Garden Frost Alert | Weekly system health',body,htmlBody:html,name:'Garden Frost Alert'});
