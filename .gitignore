@@ -1,0 +1,9 @@
+# Local dependencies and private configuration
+node_modules/
+.env
+.env.*
+.clasprc.json
+.clasp.json
+private/
+*.eml
+*.log
