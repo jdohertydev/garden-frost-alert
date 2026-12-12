@@ -97,4 +97,4 @@ This repository is a sanitised derivative of the working private script, not a d
 
 Resources: [Open-Meteo](https://open-meteo.com/), [Apps Script](https://developers.google.com/apps-script), [Apps Script quotas](https://developers.google.com/apps-script/guides/services/quotas).
 
-No software licence has been selected yet.
+Released under the [MIT License](LICENSE). External services remain subject to their own terms.
