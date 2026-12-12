@@ -33,5 +33,11 @@ The first HTML email showed an embedded chart, hourly temperature table and risk
 ### Public version
 The private deployment remains separate. Personal identifiers and live configuration were removed, and script properties and input validation added. A dependency-free Node.js test harness was created for repeatable offline checks. The public version is a derivative, not the exact deployed file.
 
+## Post-deployment incident and v1.2
+
+The first observed scheduled check failed with HTTP 429 at 13:36:22. A failure email arrived at 13:36:25. The owner registered a replacement provider, configured its key privately, installed the resilience update and ran the live tests. A successful manual live check was recorded at 13:53:07, with recovery email at 13:53:09. The observed failure-to-recovery email interval was 16 minutes 44 seconds. The original 27-minute setup-to-live measurement is unchanged; it does not include this later incident or publication work.
+
+The public test suite grew from 23 to 40 offline cases. See the [incident report](incident-2026-12-12.md) for detailed evidence, unresolved root cause and verification limits.
+
 ## Who did what
 The project owner supplied the problem, chose the requirements, reviewed the emails, operated Apps Script, configured mailboxes and verified actual results. ChatGPT generated much of the code and suggested testing, troubleshooting and documentation. The owner made the deployment decisions. No claim of independent manual implementation or a formal professional security audit is made.
